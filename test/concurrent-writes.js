@@ -1,6 +1,6 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicateAndSync, same, encode } = require('./helpers')
+const { create, replicateAndSync, replicate, sync, same, encode, decode } = require('./helpers')
 
 test('three-way fork and merge', async function (t) {
   t.comment('Setup: Create three autobees')
@@ -131,3 +131,72 @@ test('appends landing while a flush is in flight get their own position', async 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
+
+// A reorder undoes nodes and applies them again one apply at a time, and system.heads is
+// rewound meanwhile, while view still shows what was undone. An append made in that window
+// takes its links from the rewound heads, so it need not follow a node its caller could see.
+test('an append made while a node is undone links what the view shows', async function (t) {
+  let hold = null
+  const apply = (paused) =>
+    async function (nodes, view, host) {
+      for (const node of nodes) {
+        const data = decode(node.value)
+        if (data.addWriter) host.addWriter(data.addWriter, { weight: data.weight })
+        if (paused && data.msg === 'remote' && hold !== null) await hold(node)
+
+        const joined = await view.get(b4a.from('joined'))
+        const w = view.write()
+        w.tryPut(b4a.from('saw/' + data.msg), b4a.from(joined ? 'after' : 'before'))
+        if (data.msg === 'join') w.tryPut(b4a.from('joined'), b4a.from('1'))
+        await w.flush()
+      }
+    }
+
+  const a = await create(t, { apply: apply(true), fastForward: false })
+  const b = await create(t, a.key, { apply: apply(false), fastForward: false })
+  const c = await create(t, a.key, { apply: apply(false), fastForward: false })
+
+  await a.append(encode({ msg: 'add-b', addWriter: b.local.id }))
+  let stop = replicate(a, b)
+  await sync(a, b)
+  await stop()
+
+  // b cannot see the join, so its node is concurrent with it and, weighted, sorts first
+  await b.append(encode({ msg: 'remote' }))
+
+  await c.append(encode({ msg: 'join', addWriter: c.local.id }), { optimistic: true })
+  stop = replicate(a, c)
+  await a.wakeup({ key: c.local.key, length: c.local.length })
+  await sync(a, c)
+  await stop()
+  t.ok(await a.view.get(b4a.from('joined')), 'a applied the join and its view shows it')
+
+  // a's apply of b's node, which the reorder puts before the join, waits here
+  let paused = null
+  const reached = new Promise((resolve) => {
+    hold = () => {
+      hold = null
+      return new Promise((release) => resolve((paused = release)))
+    }
+  })
+
+  stop = replicate(a, b, c)
+  t.teardown(stop)
+  await reached
+
+  t.ok(await a.view.get(b4a.from('joined')), 'the view still shows the join mid-reorder')
+  const links = a.system.getLinks(a.local.key)
+  const appended = a.append(encode({ msg: 'mine' }))
+  paused()
+  await appended
+  await sync(a, b, c)
+
+  t.ok(
+    links.some((link) => b4a.equals(link.key, c.local.key)),
+    'the append links the join its caller could see'
+  )
+  for (const auto of [a, b, c]) {
+    const saw = await auto.view.get(b4a.from('saw/mine'))
+    t.is(b4a.toString(saw.value), 'after', 'and is applied after the join on every device')
+  }
+})
