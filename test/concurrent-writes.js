@@ -1,6 +1,15 @@
 const test = require('brittle')
 const b4a = require('b4a')
-const { create, replicateAndSync, same, encode } = require('./helpers')
+const {
+  create,
+  replicateAndSync,
+  replicate,
+  sync,
+  same,
+  encode,
+  apply,
+  waitFor
+} = require('./helpers')
 
 test('three-way fork and merge', async function (t) {
   t.comment('Setup: Create three autobees')
@@ -131,3 +140,85 @@ test('appends landing while a flush is in flight get their own position', async 
 function delay(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms))
 }
+
+// The drain's inner loop takes pending nodes until none are left and only then flushes the
+// local writer. A peer that has its next block pending each time the loop looks keeps it
+// going, so a local append is neither flushed, nor published, nor resolved meanwhile.
+// The peer here is fed from auto1's own apply, so the starvation is exact, not a timing.
+test('a local append is flushed while a peer keeps writing', async function (t) {
+  const ROUNDS = 64
+
+  let feed = null
+  const auto1 = await create(t, {
+    fastForward: false,
+    apply: async (nodes, view, host) => {
+      await apply(nodes, view, host)
+      if (feed !== null) await feed(nodes)
+    }
+  })
+  const auto2 = await create(t, auto1.key, { fastForward: false })
+
+  await auto1.append(encode({ addWriter: auto2.local.id }))
+  const stop = replicate(auto1, auto2)
+  t.teardown(stop)
+  await sync(auto1, auto2)
+  await auto2.append(encode({ msg: 'hello', from: 2 }))
+  await sync(auto1, auto2)
+
+  const remote = auto1.store.get({ key: auto2.local.key, active: false })
+  await remote.ready()
+  t.teardown(() => remote.close())
+
+  const localLength = auto1.local.length
+  const published = async () =>
+    Number(b4a.toString((await auto1.view.get(b4a.from('clock'))).value))
+
+  let appended = null
+  let resolved = false
+  let fed = auto2.local.length
+  let rounds = 0
+  let before = null
+  let during = null
+
+  feed = async function (nodes) {
+    for (const node of nodes) {
+      if (!b4a.equals(node.key, auto2.local.key) || node.length <= fed) continue
+      fed = node.length
+
+      if (appended === null) {
+        before = { published: await published() }
+        appended = auto1.append(encode({ msg: 'mine', from: 1 })).then(() => {
+          resolved = true
+        })
+      }
+
+      if (rounds++ === ROUNDS) {
+        during = {
+          resolved,
+          flushed: auto1.local.length > localLength,
+          published: await published()
+        }
+        feed = null
+        return
+      }
+
+      // the peer's next block is with auto1 before this apply returns
+      await auto2.append(encode({ msg: 'more', from: 2, n: rounds }))
+      while (remote.length < auto2.local.length) {
+        await new Promise((resolve) => remote.once('append', resolve))
+      }
+    }
+  }
+
+  await auto2.append(encode({ msg: 'first', from: 2 }))
+  await waitFor(() => during !== null, { timeout: 30000 })
+  await appended
+
+  t.comment(`after ${ROUNDS} blocks from the peer: ${JSON.stringify({ before, during })}`)
+  t.ok(during.flushed, 'the local node reached the local core while the peer kept writing')
+  t.ok(during.published > before.published, 'the view was published while the peer kept writing')
+  t.ok(during.resolved, 'the append resolved while the peer kept writing')
+
+  await sync(auto1, auto2)
+  t.ok(await same(auto1, auto2), 'both converge')
+})
